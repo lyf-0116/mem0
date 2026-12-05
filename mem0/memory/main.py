@@ -90,6 +90,70 @@ def _vector_store_list_rows(listed):
     return []
 
 
+def _resolve_linked_memory_ids(raw_linked_ids, uuid_mapping):
+    """Map the LLM's anti-hallucination sequential ids back to real UUIDs.
+
+    The extraction prompt hands Existing Memories out as ``{"id": "0", ...}``
+    (see the ``uuid_mapping`` built in Phase 1), so any value the model puts in
+    ``linked_memory_ids`` is one of those sequential ids. Only ids present in
+    ``uuid_mapping`` are kept — pool-missing values (hallucinated ids, stale
+    ids from another turn's list) are dropped instead of persisted. A bare
+    sequence number in stored payloads would later be mistaken for another
+    memory's UUID.
+
+    Returns a de-duplicated list of real UUIDs, or an empty list.
+    """
+    if not isinstance(raw_linked_ids, list):
+        return []
+    resolved = []
+    seen = set()
+    for linked_id in raw_linked_ids:
+        if not isinstance(linked_id, str):
+            continue
+        real_id = uuid_mapping.get(linked_id)
+        if not real_id or real_id in seen:
+            continue
+        seen.add(real_id)
+        resolved.append(real_id)
+    return resolved
+
+
+def _strip_memory_id_from_memory_links(vector_store, memory_id, filters):
+    """Remove ``memory_id`` from every memory's ``linked_memory_ids`` in scope.
+
+    Mirror of the entity-store cleanup: when a memory is deleted, other
+    memories must not keep pointing at its UUID. Rows whose link list becomes
+    empty get the field removed; rows that still link elsewhere keep the field
+    with the remaining UUIDs. Payload-only vector store updates are used, so
+    re-embedding is not required.
+
+    Non-fatal: errors on individual rows are swallowed at debug level and an
+    outer failure is downgraded to a warning so the primary delete path is
+    never broken by link cleanup.
+    """
+    search_filters = {k: v for k, v in filters.items() if k in ("user_id", "agent_id", "run_id") and v}
+    try:
+        listed = vector_store.list(filters=search_filters, top_k=10000)
+        rows = _vector_store_list_rows(listed)
+        for row in rows or []:
+            try:
+                payload = getattr(row, "payload", None) or {}
+                linked = payload.get("linked_memory_ids")
+                if not isinstance(linked, list) or memory_id not in linked:
+                    continue
+                remaining = [linked_id for linked_id in linked if linked_id != memory_id]
+                new_payload = {**payload}
+                if remaining:
+                    new_payload["linked_memory_ids"] = remaining
+                else:
+                    new_payload.pop("linked_memory_ids", None)
+                vector_store.update(vector_id=row.id, vector=None, payload=new_payload)
+            except Exception as e:
+                logger.debug(f"Memory link cleanup error for id={getattr(row, 'id', None)}: {e}")
+    except Exception as e:
+        logger.warning(f"Memory link cleanup failed for memory_id={memory_id}: {e}")
+
+
 # Fields that hold runtime auth/connection objects and must be preserved.
 # These are non-serializable objects (e.g. AWSV4SignerAuth, RequestsHttpConnection)
 # needed by clients like OpenSearch — not sensitive strings to redact.
@@ -1037,6 +1101,16 @@ class Memory(MemoryBase):
             mem_metadata["updated_at"] = mem_metadata["created_at"]
             if mem.get("attributed_to"):
                 mem_metadata["attributed_to"] = mem["attributed_to"]
+
+            # The LLM only sees anti-hallucination sequential ids ("0", "1",
+            # ...) for Existing Memories, so linked_memory_ids must be mapped
+            # back to real UUIDs here. Ids outside the provided pool (and any
+            # non-string entries) are dropped rather than persisted — a bare
+            # sequence number stored as a link would later be mistaken for
+            # another memory's UUID.
+            linked_memory_ids = _resolve_linked_memory_ids(mem.get("linked_memory_ids"), uuid_mapping)
+            if linked_memory_ids:
+                mem_metadata["linked_memory_ids"] = linked_memory_ids
 
             records.append((memory_id, text, embed_map[text], mem_metadata))
 
@@ -2141,6 +2215,11 @@ class Memory(MemoryBase):
         # that linked to it. Non-fatal — the helper swallows errors.
         self._remove_memory_from_entity_store(memory_id, session_filters)
 
+        # Memory-link cleanup: strip this memory's id from other memories'
+        # linked_memory_ids so no surviving record points at a deleted UUID.
+        # Non-fatal — the helper swallows errors.
+        _strip_memory_id_from_memory_links(self.vector_store, memory_id, session_filters)
+
         return memory_id
 
     def reset(self):
@@ -2718,6 +2797,13 @@ class AsyncMemory(MemoryBase):
             mem_metadata["updated_at"] = mem_metadata["created_at"]
             if mem.get("attributed_to"):
                 mem_metadata["attributed_to"] = mem["attributed_to"]
+
+            # Map anti-hallucination sequential ids back to real UUIDs; see
+            # the sync pipeline for the full rationale. Pool-missing ids are
+            # dropped so bare sequence numbers never reach the vector store.
+            linked_memory_ids = _resolve_linked_memory_ids(mem.get("linked_memory_ids"), uuid_mapping)
+            if linked_memory_ids:
+                mem_metadata["linked_memory_ids"] = linked_memory_ids
 
             records.append((memory_id, text, embed_map[text], mem_metadata))
 
@@ -3637,6 +3723,32 @@ class AsyncMemory(MemoryBase):
             ]
             errors.extend(batch_errors)
             deleted_count += len(results) - len(batch_errors)
+            # Every memory in the scope is being deleted, so drop
+            # linked_memory_ids from the rows we already listed instead of
+            # issuing another list() pass (which would also race with the
+            # concurrent deletes). Payload-only updates need no re-embed.
+            deleted_batch_ids = {
+                str(memory.id)
+                for memory, result in zip(batch, results)
+                if not isinstance(result, BaseException)
+            }
+            for memory in batch:
+                if str(memory.id) not in deleted_batch_ids:
+                    continue
+                payload = getattr(memory, "payload", None) or {}
+                if "linked_memory_ids" not in payload:
+                    continue
+                new_payload = {**payload}
+                new_payload.pop("linked_memory_ids", None)
+                try:
+                    await asyncio.to_thread(
+                        self.vector_store.update,
+                        vector_id=memory.id,
+                        vector=None,
+                        payload=new_payload,
+                    )
+                except Exception as e:
+                    logger.debug(f"Bulk memory link cleanup failed for id={memory.id}: {e}")
 
         if self._entity_store is not None:
             await self._bulk_clear_entity_store(filters)
@@ -3863,6 +3975,12 @@ class AsyncMemory(MemoryBase):
 
         if not skip_entity_cleanup:
             await self._remove_memory_from_entity_store(memory_id, session_filters)
+            await asyncio.to_thread(
+                _strip_memory_id_from_memory_links,
+                self.vector_store,
+                memory_id,
+                session_filters,
+            )
 
         return memory_id
 

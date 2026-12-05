@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+import hashlib
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -1378,3 +1379,220 @@ async def test_async_update_reports_not_found_when_store_finds_nothing(mocker):
         await memory._update_memory("m1", "new", {"new": [0.1, 0.2, 0.3]})
 
     memory.db.add_history.assert_not_called()
+
+
+def _build_pipeline_memory(mocker, async_mode=False):
+    """Memory/AsyncMemory wired with the mocks the V3 phased pipeline needs."""
+    _setup_mocks(mocker)
+    memory = AsyncMemory() if async_mode else Memory()
+    memory.config = mocker.MagicMock()
+    memory.config.custom_instructions = None
+    memory.config.custom_update_memory_prompt = None
+    memory.custom_instructions = None
+    memory.api_version = "v1.1"
+    memory.db.get_last_messages = MagicMock(return_value=[])
+    memory.db.save_messages = MagicMock()
+    memory.db.batch_add_history = MagicMock()
+    memory.embedding_model.embed_batch = Mock(
+        side_effect=lambda texts, action: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+    mocker.patch("mem0.memory.main.extract_entities_batch", return_value=[])
+    mocker.patch("mem0.memory.main.capture_event")
+    return memory
+
+
+def _existing_memory(memory_id, text):
+    return SimpleNamespace(id=memory_id, payload={"data": text, "hash": f"hash-{memory_id}"})
+
+
+class TestLinkedMemoryIdResolution:
+    """The LLM only sees anti-hallucination sequential ids ("0", "1", ...).
+
+    Phase 6 must translate them back to the real Existing-Memory UUIDs and
+    drop anything outside the pool — a bare "0"/"1" persisted as a link would
+    later be mistaken for another memory's UUID.
+    """
+
+    UUID_0 = "11111111-1111-1111-1111-111111111111"
+    UUID_1 = "22222222-2222-2222-2222-222222222222"
+
+    LLM_RESPONSE = json.dumps(
+        {
+            "memory": [
+                {"text": "User raised budget to 800", "linked_memory_ids": ["0", "1", "7", "0", 42]},
+                {"text": "User prefers email contact", "linked_memory_ids": "not-a-list"},
+                {"text": "User works remotely"},
+            ]
+        }
+    )
+
+    def _prime_existing(self, memory):
+        memory.vector_store.search.return_value = [
+            _existing_memory(self.UUID_0, "User's budget is 500"),
+            _existing_memory(self.UUID_1, "User cares about pricing"),
+        ]
+
+    def _stored_payloads(self, memory):
+        return memory.vector_store.insert.call_args.kwargs["payloads"]
+
+    def test_sync_maps_sequence_ids_to_uuids_and_drops_pool_misses(self, mocker):
+        memory = _build_pipeline_memory(mocker)
+        self._prime_existing(memory)
+        memory.llm.generate_response.return_value = self.LLM_RESPONSE
+
+        result = memory._add_to_vector_store(
+            messages=[{"role": "user", "content": "budget 800"}],
+            metadata={},
+            filters={"user_id": "alice"},
+            infer=True,
+        )
+
+        assert len(result) == 3
+        payloads = self._stored_payloads(memory)
+        by_text = {payload["data"]: payload for payload in payloads}
+
+        # Sequential ids resolve to UUIDs, the duplicate "0" collapses, and
+        # "7"/42 (outside the pool / wrong type) never reach the payload.
+        assert by_text["User raised budget to 800"]["linked_memory_ids"] == [self.UUID_0, self.UUID_1]
+        assert "linked_memory_ids" not in by_text["User prefers email contact"]
+        assert "linked_memory_ids" not in by_text["User works remotely"]
+        for payload in payloads:
+            assert "0" not in payload.get("linked_memory_ids", [])
+            assert "1" not in payload.get("linked_memory_ids", [])
+
+    @pytest.mark.asyncio
+    async def test_async_maps_sequence_ids_to_uuids_and_drops_pool_misses(self, mocker):
+        memory = _build_pipeline_memory(mocker, async_mode=True)
+        self._prime_existing(memory)
+        memory.llm.generate_response.return_value = self.LLM_RESPONSE
+
+        result = await memory._add_to_vector_store(
+            messages=[{"role": "user", "content": "budget 800"}],
+            metadata={},
+            effective_filters={"user_id": "alice"},
+            infer=True,
+        )
+
+        assert len(result) == 3
+        payloads = self._stored_payloads(memory)
+        by_text = {payload["data"]: payload for payload in payloads}
+        assert by_text["User raised budget to 800"]["linked_memory_ids"] == [self.UUID_0, self.UUID_1]
+        assert "linked_memory_ids" not in by_text["User works remotely"]
+
+    def test_hash_dedup_still_runs_before_link_resolution(self, mocker):
+        """The long-standing hash-dedup guard must keep dropping exact dupes."""
+        memory = _build_pipeline_memory(mocker)
+        duplicate_text = "User's budget is 500"
+        memory.vector_store.search.return_value = [
+            SimpleNamespace(
+                id=self.UUID_0,
+                payload={"data": duplicate_text, "hash": hashlib.md5(duplicate_text.encode()).hexdigest()},
+            )
+        ]
+        memory.llm.generate_response.return_value = json.dumps(
+            {"memory": [{"text": duplicate_text, "linked_memory_ids": ["0"]}]}
+        )
+
+        result = memory._add_to_vector_store(
+            messages=[{"role": "user", "content": "budget 500"}],
+            metadata={},
+            filters={"user_id": "alice"},
+            infer=True,
+        )
+
+        assert result == []
+        memory.vector_store.insert.assert_not_called()
+
+
+class TestDeleteStripsMemoryLinks:
+    """Deleting a memory must reverse-strip its id from other memories'
+    linked_memory_ids, mirroring the entity-store cleanup — otherwise new
+    memories keep pointing at a deleted UUID."""
+
+    DELETED_ID = "33333333-3333-3333-3333-333333333333"
+    SURVIVING_ID = "44444444-4444-4444-4444-444444444444"
+
+    def _prime_rows(self, memory):
+        linking_row = SimpleNamespace(
+            id=self.SURVIVING_ID,
+            payload={
+                "data": "User raised budget to 800",
+                "user_id": "alice",
+                "linked_memory_ids": [self.DELETED_ID, self.SURVIVING_ID],
+            },
+        )
+        unrelated_row = SimpleNamespace(
+            id="55555555-5555-5555-5555-555555555555",
+            payload={"data": "User likes pizza", "user_id": "alice"},
+        )
+        memory.vector_store.list.return_value = [[linking_row, unrelated_row]]
+        memory.vector_store.get.return_value = SimpleNamespace(
+            id=self.DELETED_ID,
+            payload={"data": "old budget", "user_id": "alice"},
+        )
+        return linking_row
+
+    def test_sync_delete_strips_id_from_linking_memories(self, mocker):
+        memory = _build_pipeline_memory(mocker)
+        self._prime_rows(memory)
+
+        memory.delete(self.DELETED_ID)
+
+        update_call = memory.vector_store.update.call_args
+        assert update_call.kwargs["vector_id"] == self.SURVIVING_ID
+        assert update_call.kwargs["payload"]["linked_memory_ids"] == [self.SURVIVING_ID]
+        assert self.DELETED_ID not in update_call.kwargs["payload"]["linked_memory_ids"]
+
+    def test_sync_delete_removes_field_when_no_links_remain(self, mocker):
+        memory = _build_pipeline_memory(mocker)
+        sole_link = SimpleNamespace(
+            id=self.SURVIVING_ID,
+            payload={"data": "only link", "user_id": "alice", "linked_memory_ids": [self.DELETED_ID]},
+        )
+        memory.vector_store.list.return_value = [[sole_link]]
+        memory.vector_store.get.return_value = SimpleNamespace(
+            id=self.DELETED_ID,
+            payload={"data": "old budget", "user_id": "alice"},
+        )
+
+        memory.delete(self.DELETED_ID)
+
+        payload = memory.vector_store.update.call_args.kwargs["payload"]
+        assert "linked_memory_ids" not in payload
+
+    @pytest.mark.asyncio
+    async def test_async_delete_strips_id_from_linking_memories(self, mocker):
+        memory = _build_pipeline_memory(mocker, async_mode=True)
+        self._prime_rows(memory)
+
+        await memory.delete(self.DELETED_ID)
+
+        update_call = memory.vector_store.update.call_args
+        assert update_call.kwargs["vector_id"] == self.SURVIVING_ID
+        assert update_call.kwargs["payload"]["linked_memory_ids"] == [self.SURVIVING_ID]
+
+    @pytest.mark.asyncio
+    async def test_async_delete_all_drops_link_field_for_whole_scope(self, mocker):
+        memory = _build_pipeline_memory(mocker, async_mode=True)
+        row = SimpleNamespace(
+            id=self.SURVIVING_ID,
+            payload={"data": "linking row", "user_id": "alice", "linked_memory_ids": [self.DELETED_ID]},
+        )
+        # One batch then an empty batch — cleanup must reuse the listed rows
+        # rather than issuing another list() call.
+        memory.vector_store.list.side_effect = [[[row]], [[]]]
+        memory.vector_store.get.return_value = SimpleNamespace(
+            id=self.SURVIVING_ID,
+            payload={"data": "linking row", "user_id": "alice", "linked_memory_ids": [self.DELETED_ID]},
+        )
+
+        await memory.delete_all(user_id="alice")
+
+        assert memory.vector_store.list.call_count == 2
+        update_calls = [
+            call
+            for call in memory.vector_store.update.call_args_list
+            if call.kwargs.get("vector_id") == self.SURVIVING_ID
+        ]
+        assert update_calls, "expected the surviving row's link field to be cleared"
+        assert "linked_memory_ids" not in update_calls[0].kwargs["payload"]
